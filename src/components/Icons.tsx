@@ -380,3 +380,19 @@ export const FileCodeIcon = (p: IconProps) => (
     <path d="m14 17 2-2-2-2" />
   </Svg>
 )
+
+export const PanelLeftCloseIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <rect width="18" height="18" x="3" y="3" rx="2" />
+    <path d="M9 3v18" />
+    <path d="m16 15-3-3 3-3" />
+  </Svg>
+)
+
+export const PanelLeftOpenIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <rect width="18" height="18" x="3" y="3" rx="2" />
+    <path d="M9 3v18" />
+    <path d="m14 9 3 3-3 3" />
+  </Svg>
+)

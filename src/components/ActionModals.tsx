@@ -39,14 +39,22 @@ export function RunContainerModal({
   const [volumes, setVolumes] = useState<Array<{ source: string; target: string; readOnly: boolean }>>([])
   const [env, setEnv] = useState<Array<{ key: string; value: string }>>([])
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const handleClose = () => {
+    setBusy(false)
+    setError('')
+    onClose()
+  }
 
   // Keep image synced if modal re-opened with a different default image
   const resolvedImage = image || defaultImage
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!resolvedImage.trim()) return
+    if (!resolvedImage.trim() || busy) return
     setBusy(true)
+    setError('')
     try {
       await onSubmit({
         image: resolvedImage.trim(),
@@ -62,8 +70,10 @@ export function RunContainerModal({
         volumes: volumes.filter((v) => v.source.trim() && v.target.trim()),
         env: env.filter((en) => en.key.trim()),
       })
-      onClose()
-    } finally {
+      setBusy(false)
+      handleClose()
+    } catch (err) {
+      setError((err as Error)?.message || 'Failed to start container.')
       setBusy(false)
     }
   }
@@ -71,7 +81,7 @@ export function RunContainerModal({
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={handleClose}
       title="Run New Container"
       subtitle="Launch a container with optional port forwarding, resource limits, volumes, and network attachment."
       width={620}
@@ -301,8 +311,10 @@ export function RunContainerModal({
           </label>
         </div>
 
+        {error && <div className="form-error">{error}</div>}
+
         <div className="modal-actions">
-          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>
+          <button type="button" className="btn btn-secondary" onClick={handleClose} disabled={busy}>
             Cancel
           </button>
           <button type="submit" className="btn btn-primary" disabled={busy || !resolvedImage.trim()}>
@@ -325,18 +337,27 @@ export function PullImageModal({
 }) {
   const [ref, setRef] = useState('')
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const handleClose = () => {
+    setBusy(false)
+    setError('')
+    onClose()
+  }
 
   const presets = ['nginx:alpine', 'redis:7-alpine', 'postgres:16-alpine', 'node:22-alpine', 'python:3.12-slim']
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!ref.trim()) return
+    if (!ref.trim() || busy) return
     setBusy(true)
+    setError('')
     try {
       await onSubmit(ref.trim())
       setRef('')
-      onClose()
-    } finally {
+      handleClose()
+    } catch (err) {
+      setError((err as Error)?.message || 'Failed to pull image.')
       setBusy(false)
     }
   }
@@ -344,7 +365,7 @@ export function PullImageModal({
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={handleClose}
       title="Pull Docker Image"
       subtitle="Download an image from Docker Hub or any configured container registry."
       width={480}
@@ -379,8 +400,9 @@ export function PullImageModal({
             ))}
           </div>
         </div>
+        {error && <div className="form-error">{error}</div>}
         <div className="modal-actions">
-          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>
+          <button type="button" className="btn btn-secondary" onClick={handleClose} disabled={busy}>
             Cancel
           </button>
           <button type="submit" className="btn btn-primary" disabled={busy || !ref.trim()}>
@@ -404,16 +426,25 @@ export function CreateVolumeModal({
   const [name, setName] = useState('')
   const [driver, setDriver] = useState('local')
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const handleClose = () => {
+    setBusy(false)
+    setError('')
+    onClose()
+  }
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!name.trim()) return
+    if (!name.trim() || busy) return
     setBusy(true)
+    setError('')
     try {
       await onSubmit(name.trim(), driver)
       setName('')
-      onClose()
-    } finally {
+      handleClose()
+    } catch (err) {
+      setError((err as Error)?.message || 'Failed to create volume.')
       setBusy(false)
     }
   }
@@ -421,7 +452,7 @@ export function CreateVolumeModal({
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={handleClose}
       title="Create Volume"
       subtitle="Provision persistent storage that survives container restarts and removals."
       width={460}
@@ -447,8 +478,9 @@ export function CreateVolumeModal({
             placeholder="local"
           />
         </div>
+        {error && <div className="form-error">{error}</div>}
         <div className="modal-actions">
-          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>
+          <button type="button" className="btn btn-secondary" onClick={handleClose} disabled={busy}>
             Cancel
           </button>
           <button type="submit" className="btn btn-primary" disabled={busy || !name.trim()}>
@@ -477,11 +509,42 @@ export function CreateNetworkModal({
   const [attachable, setAttachable] = useState(true)
   const [enableIPv6, setEnableIPv6] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const handleClose = () => {
+    setBusy(false)
+    setError('')
+    onClose()
+  }
+
+  const subnetPresets = [
+    { label: '172.30.0.0/16', subnet: '172.30.0.0/16', gw: '172.30.0.1' },
+    { label: '172.31.0.0/16', subnet: '172.31.0.0/16', gw: '172.31.0.1' },
+    { label: '10.20.0.0/24', subnet: '10.20.0.0/24', gw: '10.20.0.1' },
+    { label: '192.168.90.0/24', subnet: '192.168.90.0/24', gw: '192.168.90.1' },
+  ]
+
+  const driverHint: Record<CreateNetworkPayload['driver'], string> = {
+    bridge: 'Standard isolated virtual switch on this host (recommended for local apps).',
+    overlay: 'Multi-host Swarm network for distributed services.',
+    macvlan: 'Assigns a unique MAC address directly on the physical LAN.',
+    ipvlan: 'Shares host MAC with dedicated L2/L3 container IPs.',
+    none: 'Complete network isolation with loopback interface only.',
+  }
+
+  const handleSubnetChange = (val: string) => {
+    setSubnet(val)
+    const m = val.trim().match(/^(\d{1,3}\.\d{1,3}\.\d{1,3}\.)\d{1,3}\/\d{1,2}$/)
+    if (m && !gateway.trim()) {
+      setGateway(`${m[1]}1`)
+    }
+  }
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!name.trim()) return
+    if (!name.trim() || busy) return
     setBusy(true)
+    setError('')
     try {
       await onSubmit({
         name: name.trim(),
@@ -495,8 +558,12 @@ export function CreateNetworkModal({
       setName('')
       setSubnet('')
       setGateway('')
-      onClose()
-    } finally {
+      setInternal(false)
+      setAttachable(true)
+      setEnableIPv6(false)
+      handleClose()
+    } catch (err) {
+      setError((err as Error)?.message || 'Failed to create network.')
       setBusy(false)
     }
   }
@@ -504,12 +571,12 @@ export function CreateNetworkModal({
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={handleClose}
       title="Create Docker Network"
-      subtitle="Create an isolated virtual network with optional custom IPAM subnet and gateway."
-      width={500}
+      subtitle="Provision a new virtual network node right onto your topology canvas."
+      width={530}
     >
-      <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 15 }}>
         <div className="form-grid">
           <div className="form-field">
             <label>Network Name *</label>
@@ -536,13 +603,18 @@ export function CreateNetworkModal({
               <option value="none">none</option>
             </select>
           </div>
+          <div className="form-field full">
+            <div className="muted-text" style={{ fontSize: 12 }}>
+              {driverHint[driver]}
+            </div>
+          </div>
           <div className="form-field">
             <label>Subnet (CIDR)</label>
             <input
               className="input mono"
               value={subnet}
-              onChange={(e) => setSubnet(e.target.value)}
-              placeholder="e.g. 172.28.0.0/16"
+              onChange={(e) => handleSubnetChange(e.target.value)}
+              placeholder="e.g. 172.30.0.0/16"
             />
           </div>
           <div className="form-field">
@@ -551,14 +623,37 @@ export function CreateNetworkModal({
               className="input mono"
               value={gateway}
               onChange={(e) => setGateway(e.target.value)}
-              placeholder="e.g. 172.28.0.1"
+              placeholder="e.g. 172.30.0.1"
             />
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }}>
+
+        <div>
+          <div className="muted-text" style={{ fontSize: 11.5, marginBottom: 7 }}>
+            Quick IPAM presets:
+          </div>
+          <div className="chip-wrap">
+            {subnetPresets.map((p) => (
+              <button
+                key={p.subnet}
+                type="button"
+                className="chip"
+                style={{ cursor: 'pointer' }}
+                onClick={() => {
+                  setSubnet(p.subnet)
+                  setGateway(p.gw)
+                }}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap', paddingTop: 2 }}>
           <label className="checkbox-row">
             <input type="checkbox" checked={internal} onChange={(e) => setInternal(e.target.checked)} />
-            Internal only
+            Internal only (no outbound)
           </label>
           <label className="checkbox-row">
             <input type="checkbox" checked={attachable} onChange={(e) => setAttachable(e.target.checked)} />
@@ -569,8 +664,11 @@ export function CreateNetworkModal({
             Enable IPv6
           </label>
         </div>
+
+        {error && <div className="form-error">{error}</div>}
+
         <div className="modal-actions">
-          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>
+          <button type="button" className="btn btn-secondary" onClick={handleClose} disabled={busy}>
             Cancel
           </button>
           <button type="submit" className="btn btn-primary" disabled={busy || !name.trim()}>
@@ -601,19 +699,28 @@ export function ConnectNetworkModal({
   const [ip, setIp] = useState('')
   const [alias, setAlias] = useState('')
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const handleClose = () => {
+    setBusy(false)
+    setError('')
+    onClose()
+  }
 
   const selectedId = containerId || available[0]?.name || ''
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!network || !selectedId) return
+    if (!network || !selectedId || busy) return
     setBusy(true)
+    setError('')
     try {
       await onSubmit(network.id, selectedId, ip.trim() || undefined, alias.trim() || undefined)
       setIp('')
       setAlias('')
-      onClose()
-    } finally {
+      handleClose()
+    } catch (err) {
+      setError((err as Error)?.message || 'Failed to connect container.')
       setBusy(false)
     }
   }
@@ -621,7 +728,7 @@ export function ConnectNetworkModal({
   return (
     <Modal
       open={open && Boolean(network)}
-      onClose={onClose}
+      onClose={handleClose}
       title={`Connect Container to ${network?.name ?? ''}`}
       subtitle="Attach an existing container to this Docker network."
       width={460}
@@ -667,8 +774,9 @@ export function ConnectNetworkModal({
             />
           </div>
         </div>
+        {error && <div className="form-error">{error}</div>}
         <div className="modal-actions">
-          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>
+          <button type="button" className="btn btn-secondary" onClick={handleClose} disabled={busy}>
             Cancel
           </button>
           <button

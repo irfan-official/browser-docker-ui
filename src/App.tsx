@@ -7,6 +7,7 @@ import {
   RunContainerModal,
 } from './components/ActionModals'
 import { ContainerDrawer } from './components/ContainerDrawer'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import {
   AlertIcon,
   ContainerIcon,
@@ -15,6 +16,8 @@ import {
   LayersIcon,
   MoonIcon,
   NetworkIcon,
+  PanelLeftCloseIcon,
+  PanelLeftOpenIcon,
   PowerIcon,
   RefreshIcon,
   SearchIcon,
@@ -98,6 +101,9 @@ export function App() {
     const saved = localStorage.getItem('dockdesk-theme')
     return saved === 'light' ? 'light' : 'dark'
   })
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    return localStorage.getItem('dockdesk-sidebar-collapsed') === 'true'
+  })
   const [data, setData] = useState<DashboardData>(EMPTY_DATA)
   const [demoMode, setDemoMode] = useState(false)
   const [autoRefresh, setAutoRefresh] = useState(true)
@@ -133,12 +139,19 @@ export function App() {
   const [confirmBusy, setConfirmBusy] = useState(false)
 
   const [toasts, setToasts] = useState<ToastItem[]>([])
+  const [lastSyncAt, setLastSyncAt] = useState<number>(0)
   const demoRef = useRef<DashboardData | undefined>(undefined)
+  const hostRef = useRef<DashboardData['engine']['host']>(EMPTY_DATA.engine.host)
+  const inFlightRef = useRef(false)
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
     localStorage.setItem('dockdesk-theme', theme)
   }, [theme])
+
+  useEffect(() => {
+    localStorage.setItem('dockdesk-sidebar-collapsed', String(sidebarCollapsed))
+  }, [sidebarCollapsed])
 
   const pushToast = useCallback(
     (kind: ToastItem['kind'], title: string, message?: string) => {
@@ -195,20 +208,25 @@ export function App() {
     })
   }, [])
 
-  const fetchDashboard = useCallback(async () => {
+  const fetchDashboard = useCallback(async (force = false) => {
     if (demoMode) {
-      const next = createDemoDashboard(demoRef.current, data.engine.host)
+      const next = createDemoDashboard(demoRef.current, hostRef.current)
       demoRef.current = next
       setData(next)
+      setLastSyncAt(Date.now())
       recordSamples(next)
       return
     }
 
+    if (inFlightRef.current && !force) return
+    inFlightRef.current = true
     setLoading(true)
     try {
       const snap = await api.getDashboard()
+      hostRef.current = snap.engine.host
       setApiUnreachable(false)
       setData(snap)
+      setLastSyncAt(Date.now())
       if (snap.engine.running) {
         recordSamples(snap)
       }
@@ -223,18 +241,31 @@ export function App() {
         },
       }))
     } finally {
+      inFlightRef.current = false
       setLoading(false)
     }
-  }, [demoMode, data.engine.host, recordSamples])
+  }, [demoMode, recordSamples])
 
-  // Initial load + polling interval
+  // Initial load + non-overlapping 3s polling loop (no infinite useEffect churn!)
   useEffect(() => {
-    void fetchDashboard()
-    if (!autoRefresh) return
-    const interval = window.setInterval(() => {
-      void fetchDashboard()
-    }, 3000)
-    return () => window.clearInterval(interval)
+    let cancelled = false
+    let timerId: number | undefined
+
+    const runCycle = async () => {
+      if (cancelled) return
+      await fetchDashboard()
+      if (!cancelled && autoRefresh) {
+        timerId = window.setTimeout(() => {
+          void runCycle()
+        }, 3000)
+      }
+    }
+
+    void runCycle()
+    return () => {
+      cancelled = true
+      if (timerId !== undefined) window.clearTimeout(timerId)
+    }
   }, [autoRefresh, demoMode, fetchDashboard])
 
   const selectedContainer = useMemo(
@@ -403,7 +434,7 @@ export function App() {
     try {
       const res = await api.runContainer(payload)
       pushToast('success', 'Container Started', res.id.slice(0, 12))
-      await fetchDashboard()
+      void fetchDashboard()
     } catch (err) {
       pushToast('error', 'Run Failed', (err as Error).message)
       throw err
@@ -449,7 +480,7 @@ export function App() {
     try {
       await api.pullImage(ref)
       pushToast('success', 'Image Pulled', ref)
-      await fetchDashboard()
+      void fetchDashboard()
     } catch (err) {
       pushToast('error', 'Pull Failed', (err as Error).message)
       throw err
@@ -528,13 +559,50 @@ export function App() {
   // Volume actions
   const handleCreateVolume = async (name: string, driver: string) => {
     if (demoMode) {
-      pushToast('info', 'Demo Preview', `Would create volume "${name}".`)
+      const created: VolumeItem = {
+        name,
+        driver,
+        scope: 'local',
+        mountpoint: `/var/lib/docker/volumes/${name}/_data`,
+        createdAt: new Date().toISOString(),
+        labels: {},
+        options: {},
+        sizeBytes: 0,
+        sizeFormatted: '0 B',
+        links: 0,
+        usedBy: [],
+      }
+      setData((prev) => {
+        const updated = { ...prev, volumes: [created, ...prev.volumes] }
+        demoRef.current = updated
+        return updated
+      })
+      pushToast('success', 'Volume Created', name)
       return
     }
     try {
       await api.createVolume(name, driver)
+      setData((prev) => ({
+        ...prev,
+        volumes: [
+          {
+            name,
+            driver,
+            scope: 'local',
+            mountpoint: '',
+            createdAt: new Date().toISOString(),
+            labels: {},
+            options: {},
+            sizeBytes: 0,
+            sizeFormatted: '0 B',
+            links: 0,
+            usedBy: [],
+          },
+          ...prev.volumes.filter((v) => v.name !== name),
+        ],
+      }))
       pushToast('success', 'Volume Created', name)
-      await fetchDashboard()
+      void fetchDashboard()
     } catch (err) {
       pushToast('error', 'Create Failed', (err as Error).message)
       throw err
@@ -598,17 +666,78 @@ export function App() {
   // Network actions
   const handleCreateNetwork = async (payload: CreateNetworkPayload) => {
     if (demoMode) {
-      pushToast('info', 'Demo Preview', `Would create network "${payload.name}".`)
+      const newNet: NetworkItem = {
+        id: `demo-net-${Date.now()}`,
+        shortId: Math.random().toString(16).slice(2, 14),
+        name: payload.name,
+        driver: payload.driver,
+        scope: 'local',
+        createdAt: new Date().toISOString(),
+        internal: Boolean(payload.internal),
+        attachable: Boolean(payload.attachable),
+        ingress: false,
+        enableIPv6: Boolean(payload.enableIPv6),
+        subnet: payload.subnet || '172.30.0.0/16',
+        gateway: payload.gateway || '172.30.0.1',
+        ipamDriver: 'default',
+        options: {},
+        labels: {},
+        containers: [],
+        isDefault: false,
+      }
+      setData((prev) => {
+        const updated = { ...prev, networks: [newNet, ...prev.networks] }
+        demoRef.current = updated
+        return updated
+      })
+      pushToast('success', 'Network Created', payload.name)
       return
     }
     try {
-      await api.createNetwork(payload)
+      const res = await api.createNetwork(payload)
+      // Optimistically show the new network node immediately without blocking the modal on slow docker stats!
+      const optimisticNet: NetworkItem = {
+        id: res.id || payload.name,
+        shortId: (res.id || payload.name).slice(0, 12),
+        name: payload.name,
+        driver: payload.driver,
+        scope: 'local',
+        createdAt: new Date().toISOString(),
+        internal: Boolean(payload.internal),
+        attachable: Boolean(payload.attachable),
+        ingress: false,
+        enableIPv6: Boolean(payload.enableIPv6),
+        subnet: payload.subnet || '',
+        gateway: payload.gateway || '',
+        ipamDriver: 'default',
+        options: {},
+        labels: {},
+        containers: [],
+        isDefault: false,
+      }
+      setData((prev) => ({
+        ...prev,
+        networks: [optimisticNet, ...prev.networks.filter((n) => n.name !== payload.name)],
+      }))
       pushToast('success', 'Network Created', payload.name)
-      await fetchDashboard()
+      // Refresh full IPAM/inspect data asynchronously in the background
+      void fetchDashboard()
     } catch (err) {
       pushToast('error', 'Create Failed', (err as Error).message)
       throw err
     }
+  }
+
+  const handleQuickCreateNetwork = () => {
+    const existingNames = new Set(data.networks.map((n) => n.name))
+    let idx = 1
+    while (existingNames.has(`docknet-${idx}`)) idx += 1
+    const quickName = `docknet-${idx}`
+    void handleCreateNetwork({
+      name: quickName,
+      driver: 'bridge',
+      attachable: true,
+    })
   }
 
   const handleDeleteNetwork = (net: NetworkItem) => {
@@ -660,6 +789,49 @@ export function App() {
     })
   }
 
+  const handleBatchNetworkAction = (net: NetworkItem, action: 'start' | 'stop') => {
+    if (net.containers.length === 0) return
+    if (demoMode) {
+      const targetIds = new Set(net.containers.map((c) => c.id))
+      setData((prev) => {
+        const updated = {
+          ...prev,
+          containers: prev.containers.map((c) =>
+            targetIds.has(c.id)
+              ? {
+                  ...c,
+                  state: action === 'start' ? 'running' : 'exited',
+                  stats:
+                    action === 'stop'
+                      ? { ...c.stats, cpuPercent: 0, computeScore: 0 }
+                      : c.stats,
+                }
+              : c
+          ),
+        }
+        demoRef.current = updated
+        return updated
+      })
+      pushToast(
+        'success',
+        `${action === 'start' ? 'Started' : 'Stopped'} network`,
+        `${net.containers.length} container(s) updated in preview.`
+      )
+      return
+    }
+    void Promise.allSettled(net.containers.map((c) => api.containerAction(c.id, action))).then(
+      async (results) => {
+        const okCount = results.filter((r) => r.status === 'fulfilled').length
+        pushToast(
+          okCount === results.length ? 'success' : 'warning',
+          `Network ${action === 'start' ? 'Started' : 'Stopped'}`,
+          `${okCount}/${results.length} container(s) in "${net.name}" ${action === 'start' ? 'started' : 'stopped'}.`
+        )
+        await fetchDashboard()
+      }
+    )
+  }
+
   const handleConnectNetwork = async (
     netId: string,
     containerId: string,
@@ -667,13 +839,48 @@ export function App() {
     alias?: string
   ) => {
     if (demoMode) {
-      pushToast('info', 'Demo Preview', `Would connect ${containerId} to selected network.`)
+      const cont = data.containers.find(
+        (c) => c.id === containerId || c.name === containerId || c.shortId === containerId
+      )
+      if (cont) {
+        setData((prev) => {
+          const updated = {
+            ...prev,
+            networks: prev.networks.map((n) => {
+              if (n.id !== netId) return n
+              if (n.containers.some((ac) => ac.id === cont.id)) return n
+              return {
+                ...n,
+                containers: [
+                  ...n.containers,
+                  {
+                    id: cont.id,
+                    shortId: cont.shortId,
+                    name: cont.name,
+                    image: cont.image,
+                    state: cont.state,
+                    ipv4Address: ip ? `${ip}/16` : '172.29.0.10/16',
+                    ipv6Address: '',
+                    macAddress: '02:42:ac:1d:00:0a',
+                    ports: cont.ports,
+                    cpuPercent: cont.stats.cpuPercent,
+                    memUsageBytes: cont.stats.memUsageBytes,
+                  },
+                ],
+              }
+            }),
+          }
+          demoRef.current = updated
+          return updated
+        })
+      }
+      pushToast('success', 'Connected', `${containerId} wired to network in preview.`)
       return
     }
     try {
       await api.connectNetwork(netId, containerId, { ip, alias })
       pushToast('success', 'Connected', `${containerId} attached to network.`)
-      await fetchDashboard()
+      void fetchDashboard()
     } catch (err) {
       pushToast('error', 'Connect Failed', (err as Error).message)
       throw err
@@ -717,24 +924,34 @@ export function App() {
   const runningCount = data.containers.filter((c) => c.state === 'running').length
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
       {/* Sidebar */}
-      <aside className="sidebar">
+      <aside className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''}`}>
         <div className="brand">
-          <div className="brand-mark">
+          <div className="brand-mark" title="DockDesk">
             <DockLogoIcon size={20} />
           </div>
-          <div>
-            <div className="brand-name">DockDesk</div>
-            <div className="brand-sub">
-              <span>Docker Web UI</span>
-              <span className="os-chip">{platformLabel}</span>
+          {!sidebarCollapsed && (
+            <div className="brand-copy">
+              <div className="brand-name">DockDesk</div>
+              <div className="brand-sub">
+                <span>Docker Web UI</span>
+                <span className="os-chip">{platformLabel}</span>
+              </div>
             </div>
-          </div>
+          )}
+          <button
+            className="sidebar-collapse-btn"
+            onClick={() => setSidebarCollapsed((c) => !c)}
+            title={sidebarCollapsed ? 'Expand sidebar' : 'Minimize sidebar'}
+            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Minimize sidebar'}
+          >
+            {sidebarCollapsed ? <PanelLeftOpenIcon size={16} /> : <PanelLeftCloseIcon size={16} />}
+          </button>
         </div>
 
         <nav className="nav-group" aria-label="Primary navigation">
-          <div className="nav-label">Workspace</div>
+          {!sidebarCollapsed && <div className="nav-label">Workspace</div>}
           {(
             [
               ['overview', 'Overview', DashboardIcon, null],
@@ -749,63 +966,106 @@ export function App() {
               key={id}
               className={`nav-item ${section === id ? 'active' : ''}`}
               onClick={() => setSection(id)}
+              title={sidebarCollapsed ? (badge !== null ? `${label} (${badge})` : label) : undefined}
             >
               <Icon size={17} />
-              <span>{label}</span>
-              {badge !== null && <span className="nav-badge">{badge}</span>}
+              {!sidebarCollapsed && <span>{label}</span>}
+              {!sidebarCollapsed && badge !== null && <span className="nav-badge">{badge}</span>}
+              {sidebarCollapsed && badge !== null && <span className="nav-badge-dot" />}
             </button>
           ))}
         </nav>
 
         {/* Persistent Cross-Platform Docker Engine Control Card */}
-        <div className="engine-card">
-          <div className="engine-card-head">
-            <span className="engine-status-pill">
-              <span
-                className={`status-dot ${
-                  data.engine.running && !demoMode
-                    ? 'running'
-                    : data.engine.starting
-                      ? 'starting'
-                      : demoMode
+        {sidebarCollapsed ? (
+          <div className="engine-card-mini">
+            <span
+              className={`status-dot ${
+                data.engine.running && !demoMode
+                  ? 'running'
+                  : data.engine.starting || demoMode
+                    ? 'starting'
+                    : 'offline'
+              }`}
+              title={
+                demoMode
+                  ? 'Demo Mode'
+                  : data.engine.running
+                    ? 'Docker Engine Online'
+                    : 'Docker Engine Offline'
+              }
+            />
+            {!data.engine.running || demoMode ? (
+              <button
+                className="btn btn-action btn-sm"
+                style={{ width: 40, height: 36, padding: 0 }}
+                disabled={engineBusy}
+                onClick={handleStartEngine}
+                title={`Start Docker Engine (${platformLabel})`}
+              >
+                <PowerIcon size={15} />
+              </button>
+            ) : (
+              <button
+                className="icon-btn"
+                style={{ width: 40, height: 36 }}
+                onClick={() => setSection('system')}
+                title="Manage Docker Engine"
+              >
+                <ServerIcon size={15} />
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="engine-card">
+            <div className="engine-card-head">
+              <span className="engine-status-pill">
+                <span
+                  className={`status-dot ${
+                    data.engine.running && !demoMode
+                      ? 'running'
+                      : data.engine.starting
                         ? 'starting'
-                        : 'offline'
-                }`}
-              />
-              {demoMode
-                ? 'Demo Mode'
-                : data.engine.running
-                  ? 'Engine Online'
-                  : data.engine.starting
-                    ? 'Starting…'
-                    : 'Engine Offline'}
-            </span>
-            <span className="os-chip">{platformLabel}</span>
+                        : demoMode
+                          ? 'starting'
+                          : 'offline'
+                  }`}
+                />
+                {demoMode
+                  ? 'Demo Mode'
+                  : data.engine.running
+                    ? 'Engine Online'
+                    : data.engine.starting
+                      ? 'Starting…'
+                      : 'Engine Offline'}
+              </span>
+              <span className="os-chip">{platformLabel}</span>
+            </div>
+            <div className="engine-meta">
+              <span>{data.engine.info ? `v${data.engine.info.serverVersion}` : 'Daemon stopped'}</span>
+              <span className="mono">{runningCount} running</span>
+            </div>
+            {!data.engine.running || demoMode ? (
+              <button
+                className="btn btn-action btn-sm"
+                style={{ width: '100%' }}
+                disabled={engineBusy}
+                onClick={handleStartEngine}
+              >
+                <PowerIcon size={14} />
+                {engineBusy ? 'Starting…' : 'Start Docker Engine'}
+              </button>
+            ) : (
+              <button
+                className="btn btn-secondary btn-sm"
+                style={{ width: '100%' }}
+                onClick={() => setSection('system')}
+              >
+                Manage Engine
+              </button>
+            )}
           </div>
-          <div className="engine-meta">
-            <span>{data.engine.info ? `v${data.engine.info.serverVersion}` : 'Daemon stopped'}</span>
-            <span className="mono">{runningCount} running</span>
-          </div>
-          {!data.engine.running || demoMode ? (
-            <button
-              className="btn btn-action btn-sm"
-              style={{ width: '100%' }}
-              disabled={engineBusy}
-              onClick={handleStartEngine}
-            >
-              <PowerIcon size={14} />
-              {engineBusy ? 'Starting…' : 'Start Docker Engine'}
-            </button>
-          ) : (
-            <button
-              className="btn btn-secondary btn-sm"
-              style={{ width: '100%' }}
-              onClick={() => setSection('system')}
-            >
-              Manage Engine
-            </button>
-          )}
-        </div>
+        )}
       </aside>
 
       {/* Main Content */}
@@ -845,16 +1105,25 @@ export function App() {
             <button
               className={`live-toggle ${autoRefresh ? 'on' : ''}`}
               onClick={() => setAutoRefresh((v) => !v)}
-              title="Toggle 3-second auto refresh"
+              title={
+                lastSyncAt
+                  ? `Toggle 3-second auto refresh (last synced ${new Date(lastSyncAt).toLocaleTimeString()})`
+                  : 'Toggle 3-second auto refresh'
+              }
             >
-              <span className={`status-dot ${autoRefresh ? 'running' : 'offline'}`} style={{ width: 6, height: 6 }} />
-              {autoRefresh ? 'Live 3s' : 'Paused'}
+              <span
+                className={`status-dot ${
+                  !autoRefresh ? 'offline' : loading ? 'starting' : 'running'
+                }`}
+                style={{ width: 6, height: 6 }}
+              />
+              {autoRefresh ? (loading ? 'Syncing…' : 'Live 3s') : 'Paused'}
             </button>
 
             <button
               className="icon-btn"
               title="Refresh now"
-              onClick={() => void fetchDashboard()}
+              onClick={() => void fetchDashboard(true)}
             >
               <RefreshIcon size={15} className={loading ? 'spin' : ''} />
             </button>
@@ -908,88 +1177,98 @@ export function App() {
             </div>
           )}
 
-          {section === 'overview' && (
-            <OverviewView
-              data={data}
-              history={history}
-              demoMode={demoMode}
-              engineBusy={engineBusy}
-              onStartEngine={handleStartEngine}
-              onStopEngine={handleStopEngine}
-              onNavigate={setSection}
-              onSelectContainer={(c) => setSelectedContainerId(c.id)}
-              onContainerAction={handleContainerAction}
-            />
-          )}
+          <ErrorBoundary key={section} label={SECTION_TITLES[section]}>
+            {section === 'overview' && (
+              <OverviewView
+                data={data}
+                history={history}
+                demoMode={demoMode}
+                engineBusy={engineBusy}
+                onStartEngine={handleStartEngine}
+                onStopEngine={handleStopEngine}
+                onNavigate={setSection}
+                onSelectContainer={(c) => setSelectedContainerId(c.id)}
+                onContainerAction={handleContainerAction}
+              />
+            )}
 
-          {section === 'containers' && (
-            <ContainersView
-              containers={data.containers}
-              searchQuery={searchQuery}
-              onOpenRun={() => {
-                setRunDefaultImage('')
-                setRunModalOpen(true)
-              }}
-              onSelectContainer={(c) => setSelectedContainerId(c.id)}
-              onAction={handleContainerAction}
-              onDelete={handleDeleteContainer}
-              onPrune={handlePruneContainers}
-            />
-          )}
+            {section === 'containers' && (
+              <ContainersView
+                containers={data.containers}
+                searchQuery={searchQuery}
+                onOpenRun={() => {
+                  setRunDefaultImage('')
+                  setRunModalOpen(true)
+                }}
+                onSelectContainer={(c) => setSelectedContainerId(c.id)}
+                onAction={handleContainerAction}
+                onDelete={handleDeleteContainer}
+                onPrune={handlePruneContainers}
+              />
+            )}
 
-          {section === 'images' && (
-            <ImagesView
-              images={data.images}
-              searchQuery={searchQuery}
-              onOpenPull={() => setPullModalOpen(true)}
-              onRunImage={(ref) => {
-                setRunDefaultImage(ref)
-                setRunModalOpen(true)
-              }}
-              onDeleteImage={handleDeleteImage}
-              onTagImage={handleTagImage}
-              onPruneImages={handlePruneImages}
-            />
-          )}
+            {section === 'images' && (
+              <ImagesView
+                images={data.images}
+                searchQuery={searchQuery}
+                onOpenPull={() => setPullModalOpen(true)}
+                onRunImage={(ref) => {
+                  setRunDefaultImage(ref)
+                  setRunModalOpen(true)
+                }}
+                onDeleteImage={handleDeleteImage}
+                onTagImage={handleTagImage}
+                onPruneImages={handlePruneImages}
+              />
+            )}
 
-          {section === 'volumes' && (
-            <VolumesView
-              volumes={data.volumes}
-              searchQuery={searchQuery}
-              onOpenCreate={() => setCreateVolumeOpen(true)}
-              onDeleteVolume={handleDeleteVolume}
-              onPruneVolumes={handlePruneVolumes}
-              onCopy={copyText}
-            />
-          )}
+            {section === 'volumes' && (
+              <VolumesView
+                volumes={data.volumes}
+                searchQuery={searchQuery}
+                onOpenCreate={() => setCreateVolumeOpen(true)}
+                onDeleteVolume={handleDeleteVolume}
+                onPruneVolumes={handlePruneVolumes}
+                onCopy={copyText}
+              />
+            )}
 
-          {section === 'networks' && (
-            <NetworksView
-              networks={data.networks}
-              containers={data.containers}
-              volumes={data.volumes}
-              hostname={data.engine.host.hostname}
-              searchQuery={searchQuery}
-              onOpenCreate={() => setCreateNetworkOpen(true)}
-              onOpenConnect={(net) => setConnectNetTarget(net)}
-              onDisconnect={handleDisconnectNetwork}
-              onDeleteNetwork={handleDeleteNetwork}
-              onPruneNetworks={handlePruneNetworks}
-              onInspectContainer={(c) => setSelectedContainerId(c.id)}
-              onContainerAction={handleContainerAction}
-            />
-          )}
+            {section === 'networks' && (
+              <NetworksView
+                networks={data.networks}
+                containers={data.containers}
+                volumes={data.volumes}
+                hostname={data.engine.host.hostname}
+                searchQuery={searchQuery}
+                onOpenCreate={() => setCreateNetworkOpen(true)}
+                onQuickCreateNetwork={handleQuickCreateNetwork}
+                onOpenRunContainer={() => {
+                  setRunDefaultImage('')
+                  setRunModalOpen(true)
+                }}
+                onOpenCreateVolume={() => setCreateVolumeOpen(true)}
+                onOpenConnect={(net) => setConnectNetTarget(net)}
+                onQuickConnect={handleConnectNetwork}
+                onDisconnect={handleDisconnectNetwork}
+                onDeleteNetwork={handleDeleteNetwork}
+                onPruneNetworks={handlePruneNetworks}
+                onInspectContainer={(c) => setSelectedContainerId(c.id)}
+                onContainerAction={handleContainerAction}
+                onBatchNetworkAction={handleBatchNetworkAction}
+              />
+            )}
 
-          {section === 'system' && (
-            <SystemView
-              data={data}
-              demoMode={demoMode}
-              engineBusy={engineBusy}
-              onStartEngine={handleStartEngine}
-              onStopEngine={handleStopEngine}
-              onToggleDemo={handleToggleDemo}
-            />
-          )}
+            {section === 'system' && (
+              <SystemView
+                data={data}
+                demoMode={demoMode}
+                engineBusy={engineBusy}
+                onStartEngine={handleStartEngine}
+                onStopEngine={handleStopEngine}
+                onToggleDemo={handleToggleDemo}
+              />
+            )}
+          </ErrorBoundary>
         </main>
       </div>
 

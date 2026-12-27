@@ -4,8 +4,10 @@ import {
   LinkIcon,
   ListIcon,
   NetworkIcon,
+  PlayIcon,
   PlusIcon,
   ShieldIcon,
+  StopIcon,
   TrashIcon,
   UnlinkIcon,
 } from '../components/Icons'
@@ -20,12 +22,17 @@ export function NetworksView({
   hostname,
   searchQuery,
   onOpenCreate,
+  onQuickCreateNetwork,
+  onOpenRunContainer,
+  onOpenCreateVolume,
   onOpenConnect,
+  onQuickConnect,
   onDisconnect,
   onDeleteNetwork,
   onPruneNetworks,
   onInspectContainer,
   onContainerAction,
+  onBatchNetworkAction,
 }: {
   networks: NetworkItem[]
   containers: ContainerItem[]
@@ -33,14 +40,23 @@ export function NetworksView({
   hostname: string
   searchQuery: string
   onOpenCreate: () => void
+  onQuickCreateNetwork: () => void
+  onOpenRunContainer: () => void
+  onOpenCreateVolume: () => void
   onOpenConnect: (net: NetworkItem) => void
+  onQuickConnect: (netId: string, containerId: string, ip?: string, alias?: string) => Promise<void>
   onDisconnect: (netId: string, containerId: string, containerName: string) => void
   onDeleteNetwork: (net: NetworkItem) => void
   onPruneNetworks: () => void
   onInspectContainer: (container: ContainerItem) => void
-  onContainerAction: (id: string, action: 'start' | 'stop') => void
+  onContainerAction: (id: string, action: 'start' | 'stop' | 'restart') => void
+  onBatchNetworkAction: (network: NetworkItem, action: 'start' | 'stop') => void
 }) {
   const [viewMode, setViewMode] = useState<'diagram' | 'table'>('diagram')
+
+  const customCount = networks.filter((n) => !n.isDefault).length
+  const totalAttachments = networks.reduce((s, n) => s + n.containers.length, 0)
+  const internalCount = networks.filter((n) => n.internal).length
 
   const q = searchQuery.trim().toLowerCase()
   const filteredNets = networks.filter((n) => {
@@ -55,19 +71,48 @@ export function NetworksView({
 
   return (
     <>
+      {/* Compact Network Overview Strip */}
+      <div className="net-stats-strip">
+        <div className="net-stat-pill">
+          <span className="net-stat-label">Total Networks</span>
+          <span className="net-stat-value" style={{ color: 'var(--accent-bright)' }}>
+            {networks.length}
+          </span>
+        </div>
+        <div className="net-stat-pill">
+          <span className="net-stat-label">Custom Bridges</span>
+          <span className="net-stat-value" style={{ color: 'var(--violet)' }}>
+            {customCount}
+          </span>
+        </div>
+        <div className="net-stat-pill">
+          <span className="net-stat-label">Attached Links</span>
+          <span className="net-stat-value" style={{ color: 'var(--running)' }}>
+            {totalAttachments}
+          </span>
+        </div>
+        <div className="net-stat-pill">
+          <span className="net-stat-label">Internal Isolated</span>
+          <span className="net-stat-value" style={{ color: 'var(--amber)' }}>
+            {internalCount}
+          </span>
+        </div>
+      </div>
+
+      {/* Main Toolbar */}
       <div className="toolbar">
         <div className="filter-pills">
           <button
             className={`filter-pill ${viewMode === 'diagram' ? 'active' : ''}`}
             onClick={() => setViewMode('diagram')}
           >
-            <NetworkIcon size={14} /> Visual Topology Diagram
+            <NetworkIcon size={14} /> Interactive Canvas
           </button>
           <button
             className={`filter-pill ${viewMode === 'table' ? 'active' : ''}`}
             onClick={() => setViewMode('table')}
           >
-            <ListIcon size={14} /> Networks Table ({networks.length})
+            <ListIcon size={14} /> Table View ({networks.length})
           </button>
         </div>
 
@@ -90,8 +135,15 @@ export function NetworksView({
           searchQuery={searchQuery}
           onInspectContainer={onInspectContainer}
           onContainerAction={onContainerAction}
+          onBatchNetworkAction={onBatchNetworkAction}
+          onOpenCreate={onOpenCreate}
+          onQuickCreateNetwork={onQuickCreateNetwork}
+          onOpenRunContainer={onOpenRunContainer}
+          onOpenCreateVolume={onOpenCreateVolume}
           onOpenConnect={onOpenConnect}
+          onQuickConnect={onQuickConnect}
           onDisconnect={onDisconnect}
+          onDeleteNetwork={onDeleteNetwork}
         />
       ) : (
         <div className="panel">
@@ -104,7 +156,7 @@ export function NetworksView({
                   <th>Subnet / Gateway</th>
                   <th>Flags</th>
                   <th>Attached Containers</th>
-                  <th style={{ textAlign: 'right' }}>Actions</th>
+                  <th style={{ textAlign: 'right' }}>Controls</th>
                 </tr>
               </thead>
               <tbody>
@@ -136,7 +188,7 @@ export function NetworksView({
                     </td>
                     <td>
                       {net.containers.length === 0 ? (
-                        <span className="muted-text">—</span>
+                        <span className="muted-text">No containers attached</span>
                       ) : (
                         <div className="chip-wrap">
                           {net.containers.map((c) => (
@@ -166,6 +218,22 @@ export function NetworksView({
                     </td>
                     <td style={{ textAlign: 'right' }}>
                       <div className="row-actions">
+                        <button
+                          className="icon-btn icon-btn-sm active-action"
+                          title="Start all containers in network"
+                          disabled={net.containers.length === 0}
+                          onClick={() => onBatchNetworkAction(net, 'start')}
+                        >
+                          <PlayIcon size={13} />
+                        </button>
+                        <button
+                          className="icon-btn icon-btn-sm"
+                          title="Stop all containers in network"
+                          disabled={net.containers.length === 0}
+                          onClick={() => onBatchNetworkAction(net, 'stop')}
+                        >
+                          <StopIcon size={13} />
+                        </button>
                         <button
                           className="icon-btn icon-btn-sm"
                           title="Connect container"
